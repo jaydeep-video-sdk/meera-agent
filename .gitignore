@@ -1,0 +1,7 @@
+*.env
+*.json
+*.key
+__pycache__/
+.env
+secrets/
+secrets/*
