@@ -1,0 +1,57 @@
+services:
+  - type: web
+    name: meera-agent
+    runtime: python
+    repo: https://github.com/jaydeep-video-sdk/meera-agent
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 2 --threads 8 --timeout 180 --bind 0.0.0.0:$PORT
+    envVars:
+      # Core API keys (add actual values in Render Dashboard)
+      - key: VIDEOSDK_AUTH_TOKEN
+        sync: false
+      - key: GATEWAY_ID
+        sync: false
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: ELEVENLABS_API_KEY
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+
+      # Contact + Webhook
+      - key: CONTACT_NUMBER
+        sync: false
+      - key: WEBHOOK_BASE_URL
+        sync: false
+
+      # Google Sheets
+      - key: GOOGLE_SHEET_ID
+        sync: false
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        value: /etc/secrets/gcp-sa.json
+
+      # Agent defaults
+      - key: ROOM_ID
+        sync: false
+      - key: AGENT_NAME
+        value: Meera
+      - key: CALL_TO_NUMBER
+        sync: false
+      - key: EXECUTIVE_NUMBER
+        sync: false
+      - key: CONTACT_NAME
+        sync: false
+      - key: INSTRUCTIONS
+        sync: false
+
+      # Render provides $PORT automatically but we can be explicit
+      - key: PORT
+        value: 10000
+
+    secretFiles:
+      - name: gcp-service-account
+        envVarName: GOOGLE_APPLICATION_CREDENTIALS_PATH
+        mountPath: /etc/secrets/gcp-sa.json
