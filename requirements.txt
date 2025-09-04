@@ -3,7 +3,7 @@ python-dotenv
 requests
 gspread
 oauth2client
-videosdk>=0.2.0
+videosdk
 gunicorn
 uvicorn
 numpy
@@ -12,42 +12,42 @@ aiohttp
 openai
 av
 dotenv
-pyee==11.1.0
+pyee
 grpcio
 protobuf
 docstring_parser
 google-genai
-rx>=3.2.0
+rx
 smithy-aws-core
 pytz
 aws_sdk_bedrock_runtime
-click>=8.0.0
+click
 mcp
 
 # VideoSDK AI Agents Core
-videosdk-agents==0.0.24
+videosdk-agents
 
 # Real-time API and LLM-based TTS/STT Providers
-videosdk-plugins-openai>=0.0.24
-videosdk-plugins-google>=0.0.24
-videosdk-plugins-aws>=0.0.24
-videosdk-plugins-sarvamai>=0.0.24
+videosdk-plugins-openai
+videosdk-plugins-google
+videosdk-plugins-aws
+videosdk-plugins-sarvamai
 
 # Speech-to-Text (STT) Plugins
-videosdk-plugins-deepgram>=0.0.24
+videosdk-plugins-deepgram
 
 # Voice Activity Detection (VAD) and Turn Detection Plugins
-videosdk-plugins-silero>=0.0.24
-videosdk-plugins-turn-detector>=0.0.24
+videosdk-plugins-silero
+videosdk-plugins-turn-detector
 
 # Text-to-Speech (TTS) Plugins
-videosdk-plugins-elevenlabs>=0.0.24
+videosdk-plugins-elevenlabs
 
 # LLM Plugins
-videosdk-plugins-anthropic>=0.0.24
+videosdk-plugins-anthropic
 
 # Virtual Avatar Plugins
-videosdk-plugins-simli>=0.0.24
+videosdk-plugins-simli
 
 # Core Dependencies
 fastmcp
