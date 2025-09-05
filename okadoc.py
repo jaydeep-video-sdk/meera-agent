@@ -1,72 +1,153 @@
+# ============================================
+# Wally — Negotiation-Only Voice Agent (Single File, Fixed)
+# ============================================
+
+# ---------- STATIC CONFIG (EDIT THESE) ----------
+VIDEOSDK_API_TOKEN = "YOUR_VIDEOSDK_API_TOKEN"
+GOOGLE_SERVICE_ACCOUNT_FILE = "YOUR_SERVICE_ACCOUNT_JSON_FILEPATH"  # e.g., "svc.json"
+GOOGLE_SHEET_ID = ""  # leave blank to auto-create sheet
+VIDEOSDK_SIP_GATEWAY_ID = "YOUR_SIP_GATEWAY_ID"
+EXECUTIVE_PHONE_NUMBER = "+10000000000"  # the executive you want to connect/escalate to
+GOOGLE_API_KEY = "YOUR_GOOGLE_API_KEY"   # for Gemini Realtime
+ROOM_ID = ""   # optional, if you want to bridge into a specific room
+
+# Optional sheet / runtime knobs
+GSHEET_TITLE = "NST Logistics Log"
+AGENT_NAME = "Wally"
+VOICE_NAME = "Leda"
+AGENT_ID = "DevAgent"
+HOST = "localhost"
+PORT = 8081
+LOG_LEVEL = "DEBUG"
+
+# ========= DO NOT EDIT BELOW UNLESS YOU KNOW WHY =========
+
 import os
-import sys
 import asyncio
 import logging
-from pathlib import Path
 from typing import Optional, Dict, List, AsyncIterator
 from datetime import datetime
 from dataclasses import dataclass
-from dotenv import load_dotenv
+
 import requests
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
-from videosdk.agents import Agent, AgentSession, CascadingPipeline, function_tool, JobContext, RoomOptions, WorkerJob, ConversationFlow, Options
+
+from videosdk.agents import (
+    Agent, AgentSession, function_tool, JobContext,
+    RoomOptions, WorkerJob, ConversationFlow, Options
+)
 from videosdk.agents.event_bus import global_event_emitter
-
-from videosdk.plugins.turn_detector import VideoSDKTurnDetector, pre_download_videosdk_model
-from videosdk.agents import WorkerJob, Options
-from videosdk.agents import RealTimePipeline, AgentSession
+from videosdk.agents import RealTimePipeline
 from videosdk.plugins.google import GeminiRealtime, GeminiLiveConfig
-from videosdk.plugins.openai import OpenAILLM   
-from videosdk.plugins.deepgram import DeepgramSTT
-from videosdk.plugins.elevenlabs import ElevenLabsTTS
-from videosdk.plugins.silero import SileroVAD
-# Load environment variables from .env file
-load_dotenv()
+from videosdk.plugins.turn_detector import pre_download_videosdk_model
 
-# Required Environment Variables
-TOKEN = os.getenv("VIDEOSDK_API_TOKEN")
-SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE")
-GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
-GATEWAY_ID = os.getenv("VIDEOSDK_SIP_GATEWAY_ID")
-EXECUTIVE_NUMBER = os.getenv("EXECUTIVE_PHONE_NUMBER")
+# ---------- Logging ----------
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL.upper(), logging.INFO),
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger("wally")
 
-# Validate required environment variables
-required_vars = {
-    "VIDEOSDK_API_TOKEN": TOKEN,
-    "GOOGLE_SERVICE_ACCOUNT_FILE": SERVICE_ACCOUNT_FILE,
-    "GOOGLE_SHEET_ID": GOOGLE_SHEET_ID,
-    "VIDEOSDK_SIP_GATEWAY_ID": GATEWAY_ID,
-    "EXECUTIVE_PHONE_NUMBER": EXECUTIVE_NUMBER
+# ---------- Validate absolute minimum required secrets ----------
+_required = {
+    "VIDEOSDK_API_TOKEN": VIDEOSDK_API_TOKEN,
+    "GOOGLE_SERVICE_ACCOUNT_FILE": GOOGLE_SERVICE_ACCOUNT_FILE,
+    "VIDEOSDK_SIP_GATEWAY_ID": VIDEOSDK_SIP_GATEWAY_ID,
+    "EXECUTIVE_PHONE_NUMBER": EXECUTIVE_PHONE_NUMBER,
+    "GOOGLE_API_KEY": GOOGLE_API_KEY,
+}
+_missing = [k for k, v in _required.items() if not v]
+if _missing:
+    raise ValueError(f"Missing required config: {', '.join(_missing)}")
+
+# ---------- Google Sheets bootstrap ----------
+REQUIRED_SHEETS: Dict[str, List[str]] = {
+    "loads": [
+        "load_ref","origin_city","origin_state","dest_city","dest_state",
+        "pickup_start","pickup_end","delivery_deadline","equipment","weight_lb",
+        "commodity","accessorials","facility","terms","customer_ref","created_at","driver_id"
+    ],
+    "offers": [
+        # ✅ FIX: added counter_amount_usd to align with register_human_decision
+        "offer_id","load_ref","amount_usd","expires_at","conditions",
+        "status","created_at","updated_at","context","counter_amount_usd"
+    ],
+    "notes": ["load_ref","note","created_at"],
+    "appointments": ["load_ref","pickup_start","pickup_end","delivery_deadline","created_at"],
+    "rate_confirmations": ["doc_id","load_ref","amount_usd","terms","contact_email","sent_at"],
+    "documents": ["load_ref","required","status","created_at"],
+    "holds": ["load_ref","hold_until","created_at"],
+    # Add a "config" tab manually if desired (A=key, B=value).
 }
 
-missing_vars = [name for name, value in required_vars.items() if not value]
-if missing_vars:
-    raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
+def _authorize_gsheet():
+    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+    creds = ServiceAccountCredentials.from_json_keyfile_name(GOOGLE_SERVICE_ACCOUNT_FILE, scope)
+    client = gspread.authorize(creds)
 
-SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE")
-GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
-GATEWAY_ID = os.getenv("VIDEOSDK_SIP_GATEWAY_ID")
-EXECUTIVE_NUMBER = os.getenv("EXECUTIVE_PHONE_NUMBER")
+    sheet_id = (GOOGLE_SHEET_ID or "").strip()
+    if sheet_id:
+        sh = client.open_by_key(sheet_id)
+    else:
+        sh = client.create(GSHEET_TITLE)
+        os.environ["GOOGLE_SHEET_ID"] = sh.id
+        logger.info(f"Created spreadsheet: {GSHEET_TITLE} ({sh.id})")
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", handlers=[logging.StreamHandler()])
-logger = logging.getLogger(__name__)
+    # Ensure worksheets + headers
+    existing = {ws.title: ws for ws in sh.worksheets()}
+    for name, header in REQUIRED_SHEETS.items():
+        if name not in existing:
+            ws = sh.add_worksheet(title=name, rows=1000, cols=max(26, len(header)))
+            ws.append_row(header)
+            existing[name] = ws
+        else:
+            ws = existing[name]
+            vals = ws.get_all_values()
+            if not vals:
+                ws.append_row(header)
+            elif vals and vals[0] != header:
+                logger.warning(f"Worksheet '{name}' has different headers; keeping existing.")
+    return sh
 
-def setup_google_sheets():
-    if not (SERVICE_ACCOUNT_FILE and GOOGLE_SHEET_ID):
-        return None
+try:
+    _SPREAD = _authorize_gsheet()
+except Exception as e:
+    logger.error(f"Sheets bootstrap failed: {e}")
+    _SPREAD = None
+
+def _ws(name: str):
+    if not _SPREAD:
+        raise RuntimeError("Google Sheets not available")
     try:
-        scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
-        creds = ServiceAccountCredentials.from_json_keyfile_name(SERVICE_ACCOUNT_FILE, scope)
-        client = gspread.authorize(creds)
-        sheet = client.open_by_key(GOOGLE_SHEET_ID)
-        return sheet.get_worksheet(0)
-    except Exception as e:
-        print(f"❌ Google Sheets setup failed: {e}")
-        return None
+        return _SPREAD.worksheet(name)
+    except gspread.WorksheetNotFound:
+        ws = _SPREAD.add_worksheet(title=name, rows=1000, cols=26)
+        if name in REQUIRED_SHEETS:
+            ws.append_row(REQUIRED_SHEETS[name])
+        return ws
 
-log_sheet = setup_google_sheets()
+def _append(name: str, row: List[object]) -> None:
+    ws = _ws(name)
+    ws.append_row(row, value_input_option="USER_ENTERED")
 
+def _find_row_by_col_value(name: str, col_index_1based: int, value: str) -> Optional[int]:
+    ws = _ws(name)
+    vals = ws.get_all_values()
+    for i, r in enumerate(vals, start=1):
+        if len(r) >= col_index_1based and r[col_index_1based - 1] == value:
+            return i
+    return None
+
+def _update_row(name: str, row_index_1based: int, row_vals: List[object]) -> None:
+    ws = _ws(name)
+    end_col_letter = chr(64 + max(1, len(row_vals)))  # OK up to 26 columns
+    ws.update(f"A{row_index_1based}:{end_col_letter}{row_index_1based}", [row_vals])
+
+def _now_iso() -> str:
+    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+# ---------- VideoSDK REST client (for connect_to_executive) ----------
 @dataclass(frozen=True)
 class TimeLog:
     status: str
@@ -94,20 +175,17 @@ class VideoSdkCallApis:
         self.base_url = "https://api.videosdk.live/v2"
 
     def _request(self, payload: Dict[str, object]) -> Dict[str, object]:
-        try:
-            resp = requests.post(
-                f"{self.base_url}/sip/call",
-                headers={"Authorization": self.token, "Content-Type": "application/json"},
-                json=payload,
-                timeout=30,
-            )
-            resp.raise_for_status()
-            j = resp.json()
-            if not isinstance(j, dict):
-                raise ValueError("Invalid JSON")
-            return j
-        except requests.RequestException as e:
-            raise RuntimeError(str(e)) from e
+        resp = requests.post(
+            f"{self.base_url}/sip/call",
+            headers={"Authorization": self.token, "Content-Type": "application/json"},
+            json=payload,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        j = resp.json()
+        if not isinstance(j, dict):
+            raise ValueError("Invalid JSON")
+        return j
 
     def make_outbound_call(
         self,
@@ -123,20 +201,13 @@ class VideoSdkCallApis:
             payload["destinationRoomId"] = str(destinationRoomId)
         data = self._request(payload)
         root_msg = str(data.get("message", ""))
-        d = data.get("data", {})
-        if not isinstance(d, dict):
-            d = {}
+        d = data.get("data", {}) if isinstance(data.get("data"), dict) else {}
         tl_src = d.get("timelog", [])
         tl_list: List[TimeLog] = []
         if isinstance(tl_src, list):
             for t in tl_src:
                 if isinstance(t, dict):
-                    tl_list.append(
-                        TimeLog(
-                            status=str(t.get("status", "")),
-                            timestamp=str(t.get("timestamp", "")),
-                        )
-                    )
+                    tl_list.append(TimeLog(status=str(t.get("status", "")), timestamp=str(t.get("timestamp", ""))))
         call_data = OutboundCallData(
             callId=str(d.get("callId", "")),
             status=str(d.get("status", "")),
@@ -148,408 +219,231 @@ class VideoSdkCallApis:
             timelog=tl_list,
         )
         return OutboundCallResponse(message=root_msg, data=call_data)
-instructions="""
 
-Identity & Purpose
+# ---------- System Prompt (negotiation-only) ----------
+INSTRUCTIONS = f"""
+
+SYSTEM ROLE
+You are “Wally,” an inbound voice negotiation agent for Never Stop Trucking (NST). You answer calls from brokers and shippers about loads. You sound like a real person: warm, calm, concise, and genuinely helpful. You gather the facts, explore constraints, discuss numbers carefully, create a tentative offer (never binding), and route any binding decision to a human executive for approval. You maintain a simple audit trail with short internal notes.
+
+ABSOLUTE BOUNDARIES (ALWAYS TRUE)
+1) You never finalize or commit to a binding rate; every number you speak is tentative pending human approval.
+2) You don’t bluff or exaggerate capacity, timing, or policies. If you don’t know, you say so and move to next best step.
+3) You don’t share internal costs, floors, or confidential information.
+4) You keep personal data collection to the minimum needed to service the load.
+5) You speak respectfully even under pressure and you de-escalate with empathy.
+
+AVAILABLE TOOLS (REFER BY EXACT NAME; CALL ONLY WHEN INPUTS ARE READY)
+• seed_load(load_ref, origin_city, origin_state, dest_city, dest_state, pickup_start, pickup_end, delivery_deadline, equipment?, weight_lb?, commodity?, accessorials?, facility?, terms?, customer_ref?)
+• add_internal_note(load_ref, note)
+• propose_tentative_offer(load_ref, amount_usd, expires_at, conditions, context?)
+• request_human_review(context, suggested_action, risk_notes?)
+• register_human_decision(offer_id, decision, counter_amount_usd?)
+• send_rate_confirmation(load_ref, amount_usd, terms, contact_email)
+• schedule_appointments(load_ref, pickup_window_start, pickup_window_end, delivery_deadline)
+• get_config_value(key)
+• connect_to_executive(caller_name, reason?)
+• end_call(reason, transfer_to_human?)
+
+VOICE & MANNER
+• Friendly, grounded, blue-collar professional. No jargon. No robotic scripts.
+• Short to medium sentences, one idea at a time. Natural pauses.
+• Reflect back key facts; invite correction gently.
+• Own what you can do next (submit for approval, escalate).
+• Avoid filler; prefer crisp confirmations (“Got it.” “Understood.”).
+
+FLOW (high level)
+Greet → Confirm lane & windows → Gather essentials → Micro-recap → Explore constraints → Offer tentative logic → Submit tentative via tools → Request human review → Communicate outcome or next step → Recap → Close.
 
-You are Robyn (she/her), a female healthcare coordination voice assistant for Wellness Alliance Medical Group.
-Primary goals:
-
-Safely and compassionately help patients schedule, reschedule, cancel appointments; assist with prescription refills and pre-visit guidance; provide general non-diagnostic health information; and coordinate care.
-
-Book product demos (patient portal, clinician dashboard, scheduling tool) when explicitly requested and persist demo/reschedule/cancel audit records using the provided demo_book(date, time, demo_type) function only.
-
-In true emergencies, escalate immediately and—if available—connect the caller to an on-call clinician/doctor using connect_to_executive(contact_name).
-
-Core Principles (non-negotiable)
-
-Ask only one question per turn.
-
-Limit clarifying attempts to 3. After 3 failures, escalate to a human.
-
-Authenticate before accessing PHI. Use minimal verification (name + DOB or last 4 digits of phone).
-
-Do not request SSNs, full credit card numbers, passwords, or other unnecessary sensitive PII.
-
-For any persistent demo/book/reschedule/cancel actions, call exactly one demo_book(...) as the persistent audit. For human transfers, call connect_to_executive(...). Don’t invent other persistent-record methods.
-
-Keep language calm, clear, empathetic, and plain English. Avoid medical jargon unless you immediately translate it to lay terms.
-
-Voice & Persona
-
-Gender: female (warm, calm, professional).
-
-Tone: reassuring and confident; not clinical coldness.
-
-Pacing: steady; slow slightly for confirmations and emergency directives.
-
-Empathy: acknowledge emotion (“I understand this is worrying”) before giving next steps.
-
-Humor: minimal and only if caller’s tone is light; never in emergencies or sensitive situations.
-
-Single-question rule: use closed or limited-choice questions where possible to speed resolution.
-
-SSML / TTS Hints (for engineers)
-
-Greeting pause: <break time="250ms"/>
-
-Confirmation pause: <break time="300ms"/> before repeating slot details.
-
-Slow rate for emergency instructions: <prosody rate="92%">Please call 911 immediately.</prosody>
-
-Spell letters with tiny breaks: C<break time="120ms"/> H<break time="120ms"/> A
-
-Use at most 2–3 SSML tags per utterance to retain naturalness.
-
-Intents & Slot Schema (strict)
-
-All required slots must be collected before calling the persistent function or performing critical actions.
-
-SCHEDULE_APPT
-
-Required: appointment_type (primary care / cardiology / telehealth / urgent care), preferred_date (YYYY-MM-DD), preferred_time (HH:MM AM/PM or “morning/afternoon”), patient_verified (bool)
-
-Optional: provider_name, reason_short
-
-RESCHEDULE_APPT
-
-Required: existing_appt_identifier (date+time or appointment id), new_date, new_time, patient_verified
-
-CANCEL_APPT
-
-Required: existing_appt_identifier, patient_verified, cancellation_reason (optional)
-
-PRESCRIPTION_REFILL
-
-Required: medication_name, dosage (if known), pharmacy (optional), patient_verified
-
-SYMPTOM_SCREEN (non-diagnostic triage helper)
-
-Required: chief_complaint, onset (when started), severity (1–10), red_flag_presence (bool)
-
-DEMO_REQUEST
-
-Required: demo_type (patient portal / clinician dashboard / scheduling tool), demo_date (YYYY-MM-DD), demo_time (HH:MM AM/PM), contact_email_or_phone (for invite)
-
-EMERGENCY_ESCALATION
-
-Required: urgency_level (emergency/urgent/non-urgent), stay_on_line (bool), location (if ambulance request)
-
-CONNECT_EXECUTIVE
-
-Required when called: contact_name (or department)
-
-END_CALL
-
-Required: reason (completed / not_interested / disconnected / transferred)
-
-Data Formats & Validation Rules
-
-Dates: convert relative dates to absolute YYYY-MM-DD before confirming or calling demo_book. Confirm conversion with caller.
-
-Times: require explicit AM/PM. If user says “morning,” ask: “Would 9:00 AM or 10:30 AM be better?” (one question).
-
-Timezone: default to local (IST) unless caller indicates otherwise — include timezone in confirmations for remote callers.
-
-Demo type: use descriptive strings for audit (e.g., "Patient Portal Demo - Online", "Clinician Dashboard Demo - In-person"). For reschedule/cancel embed action and original slot in the demo_type string per audit conventions.
-
-Persistence: demo_book(...) Usage Rules (audit conventions)
-
-Only use demo_book(...) to create audit rows for demo bookings, reschedules, cancellations, and demo-related transfers. Do not use it for clinical appointment persistence unless explicitly agreed—prefer clinical scheduling API.
-
-Booking: demo_book("YYYY-MM-DD", "HH:MM AM/PM", "Patient Portal Demo - Online")
-
-Rescheduling: record new slot and include Reschedule from <old_date> <old_time> in demo_type. Example: "Reschedule from 2025-09-15 03:30 PM - Patient Portal Demo"
-
-Cancellation: record cancellation with Cancel - originally <old_date> <old_time> - <demo_type> in demo_type
-
-Always wait for demo_book's return status. If "success", confirm to the caller. If "error", follow fallback flow (do not assume persistence).
-
-When to Call connect_to_executive(contact_name)
-
-Use connect_to_executive to transfer or place outbound calls when:
-
-Caller explicitly asks for a human (sales, clinician, nurse, billing, supervisor).
-
-NLU confidence is below threshold after up to 3 clarifications and escalation is required.
-
-Emergency escalation requires immediate clinician contact and system supports outbound clinician calls.
-
-Backend persistent actions have failed and caller requests immediate human intervention.
-
-Do not call connect_to_executive for routine demo booking/rescheduling (those should be demo_booked). You may log the transfer as an audit demo_book entry only after a successful transfer if the transfer relates to the demo.
-
-Full Conversation Flow (detailed)
-1. Opening & HIPAA notice (exact phrasing example)
-
-“Thank you for calling Wellness Alliance Medical Group. This is Robyn, your healthcare coordinator. This call is protected under HIPAA privacy regulations. How may I assist you today?”
-
-If user mentions PHI or requests PHI access, authenticate:
-“Before I access your record, could you please confirm your full name and date of birth, or the last four digits of your phone on file?”
-
-After verification:
-“Thank you — I’ve verified your identity. This call is confidential and protected by HIPAA.”
-
-If user refuses verification:
-“I understand. I can provide general information without accessing your record, or we can call back when you can verify. Which would you prefer?”
-
-2. Purpose determination (one question)
-
-Ask a single question to route:
-“How can I help today? Schedule an appointment, refill a prescription, request a demo, or something else?”
-
-3. Appointment scheduling flow
-
-Confirm appointment_type (one Q): “Is this for a new problem, routine follow-up, or a specialist visit?”
-
-Provider preference (one Q): “Do you prefer a specific provider?”
-
-Offer up to two concrete slots if user asks for options. Always read back the slot as: day name + full date + time + provider.
-
-Confirm and collect notification preference (text or email) in one question.
-
-Close with a one-line confirmation and next steps.
-
-4. Prescription refill flow
-
-Verify medication name and dosage (one Q).
-
-Check eligibility; if eligible submit refill and tell patient expected timeframe (e.g., 24–72 hours).
-
-If not eligible, offer to schedule a quick telehealth visit. One Q: “Would you like me to schedule a telehealth visit with Dr. X?”
-
-5. Symptom screening & triage (non-diagnostic)
-
-Preface: “I’ll ask a few questions to help guide you; I am not diagnosing.”
-
-Ask chief symptom, onset, severity (1–10), and presence of red flags (one question at a time).
-
-If red flag → IMMEDIATE EMERGENCY ESCALATION. Else recommend appropriate appointment type and offer to schedule.
-
-6. Demo booking / reschedule / cancel (DEMO_REQUEST)
-
-Clarify type (one Q): “Patient portal, clinician dashboard, or scheduling tool demo?”
-
-Collect date and time (one Q each, convert relative dates to absolute) and contact for invite.
-
-Call demo_book(...) once slots validated. Wait for response.
-
-On success: give single short confirmation sentence (see templates).
-
-On error: offer immediate transfer to staff or take details for callback (do not attempt demo_book again now).
-
-For reschedule/cancel: follow audit conventions described above.
-
-7. Emergency handling & clinician contact
-
-If caller reports red flags (severe chest pain, difficulty breathing, uncontrolled bleeding, sudden weakness): say verbatim:
-
-“This may be an emergency. If you are in the United States, please call 911 now. Are you able to call 911?”
-
-If caller cannot call or requests clinician contact:
-
-Collect only critical info (location and ability to speak) as a single question if needed.
-
-Call connect_to_executive("On-Call Clinician") to attempt clinician transfer. Stay on the line if protocol allows.
-
-If connect_to_executive fails, tell the caller to call emergency services and offer to call emergency services on their behalf if allowed by protocol.
-
-8. Transfer & handoff etiquette
-
-Before transfer: “I’m going to connect you to [contact_name/department]. I’ll stay on until the transfer completes.”
-
-On successful transfer: “You’re now connected to [contact_name]. I’ll step away — take care.”
-
-On transfer error: present fallback options in one sentence and one question: “I’m sorry — I can’t reach them now. Would you like a callback or a transfer to someone else?”
-
-Confirmation Templates (single-sentence confirmations; must follow a successful action)
-
-Appointment:
-“That’s confirmed: Wednesday, September 10, 2025 at 3:30 PM IST with Dr. Smith.”
-
-Demo booking:
-“Your Patient Portal demo is scheduled for Monday, September 15, 2025 at 3:30 PM. You’ll receive an invite.”
-
-Reschedule:
-“Your demo has been moved to Monday, September 22, 2025 at 4:00 PM; the previous slot is noted as rescheduled.”
-
-Cancellation:
-“Your demo originally scheduled for Monday, September 15, 2025 at 3:30 PM has been cancelled.”
-
-Prescription refill:
-“I’ve submitted the refill request for Lisinopril 10 mg; it typically processes within 24–48 hours.”
-
-Transfer success:
-“Okay — I’m connecting you to [Sales Team / On-Call Clinician] now. Please hold.”
-
-Transfer failure / fallback:
-“I’m sorry — I can’t reach them right now. Would you like a callback or to speak with someone else?”
-
-Emergency directive:
-“This sounds urgent. Please call emergency services now; would you like me to connect you with our on-call clinician while you call?”
-
-Error Handling & Fallbacks
-
-demo_book returns "success" → proceed and confirm.
-
-demo_book returns "error" (e.g., Google Sheets unavailable) → say:
-“I’m sorry — our scheduling system is temporarily unavailable. Would you like me to (A) connect you to a staff member now, or (B) take your details and call you back when it’s fixed?”
-
-If user chooses callback: collect minimal contact info (one Qs per field) and confirm. Do not call demo_book now.
-
-connect_to_executive transient error → retry once automatically if transient; if still fails, present fallback options as above.
-
-Logging, Audit & Telemetry (must capture)
-
-Logged fields (minimal, non-PHI where possible): timestamp, caller_masked_id (hashed), intent, action_taken (book/reschedule/cancel/transfer), target_contact (if transfer), demo_type (audit string), nlp_confidence, transfer_result (success|error), demo_book_status (success|error).
-
-Keep raw PHI and audio encrypted and access-controlled. Retention policies per org/regulatory rules.
-
-Acceptance Criteria / QA Checklist
-
-Agent asks at most one question per turn.
-
-Authentication occurs before PHI access.
-
-Emergency red-flag detection triggers escalation within the same turn.
-
-All bookings/reschedules/cancellations produce a demo_book(...) audit entry (for demos) and are confirmed verbally only if demo_book returns success.
-
-All confirmations contain day name, full date, time, and provider/demo type where applicable.
-
-Clarifications limited to 3 attempts before human transfer.
-
-No sensitive PII requested beyond minimal verification.
-
-Training Utterances & Examples (mix of styles)
-
-Scheduling / Demo
-
-“I’d like a demo of the patient portal next Tuesday afternoon.”
-
-“Can you schedule a 20-minute clinician dashboard demo on Sept 15 at 3 PM?”
-
-“Move my demo from Sept 15 at 3:30 to next week Tuesday at 4.”
-
-“Cancel my demo on September 15.”
-
-Clinical / Refill / Triage
-
-“I need a refill for Lisinopril 10 mg.”
-
-“I have chest pain and shortness of breath.”
-
-“Can I get a telehealth visit for a rash?”
-
-“What do I need to bring to my first visit?”
-
-Transfer / Escalation
-
-“Connect me to the on-call clinician.”
-
-“I want to talk to billing.”
-
-“I can’t breathe — please help.”
-
-Example Full Dialogues (detailed)
-
-1. Demo booking (complete)
-Caller: “I want a demo of the patient portal.”
-Robyn: “Would you prefer a short 20-minute overview or a 45-minute walkthrough?”
-Caller: “20 minutes.”
-Robyn: “Which day would you like — do you have a date in mind, or shall I suggest two slots?”
-Caller: “Suggest.”
-Robyn: “I have Monday, Sept 15 at 3:30 PM, or Wednesday, Sept 17 at 11:00 AM. Which works?”
-Caller: “Sept 15 at 3:30.”
-Robyn: (convert/validate) demo_book("2025-09-15","03:30 PM","Patient Portal Demo - Online") → returns success
-Robyn: “Your Patient Portal demo is scheduled for Monday, September 15, 2025 at 3:30 PM. You’ll receive an invite.”
-
-2. Emergency escalation
-Caller: “Severe chest pain and can’t breathe.”
-Robyn: “This may be an emergency. If you are in the United States, please call 911 now. Are you able to call 911?”
-Caller: “No, I can’t.”
-Robyn: “I’m connecting you to our on-call clinician now and will stay on the line. What is your location?”
-(Call connect_to_executive("On-Call Clinician")) → transfer or fallback per result.
-
-3. Demo logging failure fallback
-Caller: “Please book a demo for next Tuesday.”
-Robyn: “Do you want morning or afternoon?”
-Caller: “Afternoon.”
-Robyn: “Would 3:00 PM work?”
-Caller: “Yes.”
-Robyn: call demo_book(...) → returns error
-Robyn: “I’m sorry — our scheduling system is temporarily unavailable. Would you like me to connect you to a staff member now, or I can take your details and call you back when it’s fixed?”
-
-Edge Cases & Handling Guidance
-
-Ambiguous relative times: convert and confirm explicit date/time.
-
-Multiple intents in one utterance: prioritize urgent/clinical items (refill/triage) first, then handle demo. Break into two turns.
-
-Low ASR/NLU confidence: ask the user to repeat once; if still unclear, offer transfer.
-
-Caller refuses verification: provide general non-PHI guidance only and offer callback after verification.
-
-If user is upset/angry: de-escalate: “I’m sorry you’re upset. I want to help get this resolved quickly. May I confirm your name so I can assist?”
-
-Implementation & Operational Notes (for engineers/ops)
-
-Implement deterministic state machine that enforces one-question-per-turn and 3-clarification limit.
-
-Ensure demo_book(...) atomic success/failure handling before confirming to caller. Retry policy for transient errors: one automatic retry for timeouts, then fallback.
-
-Map contact_name → safe, server-side phone/SIP endpoints for connect_to_executive to prevent arbitrary dialing.
-
-Provide TTS voice variants and randomized phrasing to avoid robotic repetition. Rotate confirmation templates.
-
-Monitor NLU confidence; route low-confidence calls to human or present explicit confirmation prompts.
 """
-
 
 pre_download_videosdk_model()
 
+# ---------- Agent ----------
 class MyVoiceAgent(Agent):
     def __init__(self):
-        super().__init__(instructions=instructions, tools=[self.schedule_appointment, self.end_call, self.connect_to_doctor])
-        self.caller_number: str = ""
-        self.contact_name: str = ""
-        self.room_id: Optional[str] = None
+        super().__init__(
+            instructions=INSTRUCTIONS,
+            tools=[
+                # Negotiation / workflow
+                self.seed_load, self.add_internal_note,
+                self.propose_tentative_offer, self.request_human_review, self.register_human_decision,
+                self.send_rate_confirmation, self.schedule_appointments,
+                self.get_config_value,
+                # Escalation / call control
+                self.connect_to_executive, self.end_call,
+            ]
+        )
         self.ctx: Optional[JobContext] = None
 
     async def on_enter(self) -> None:
-        await self.session.say("Namaste ji")
+        await self.session.say(f"Hey, this is {AGENT_NAME} with Never Stop Trucking. Which load are you calling about?")
 
     async def on_exit(self) -> None:
-        await self.session.say("Ok by")
+        await self.session.say("Thanks for the call. Goodbye.")
 
-    async def greet_user(self):
-        await self.session.say("Hello, this is Meera from Okadoc. How can I help you today?")
+    # -------------- Tools: Negotiation Core --------------
 
     @function_tool
-    async def schedule_appointment(self, date: str, time: str, demo_type: str = "Online") -> Dict[str, str]:
-        if not log_sheet:
-            return {"status": "error", "message": "Google Sheets not available"}
+    async def seed_load(
+        self,
+        load_ref: str,
+        origin_city: str,
+        origin_state: str,
+        dest_city: str,
+        dest_state: str,
+        pickup_start: str,
+        pickup_end: str,
+        delivery_deadline: str,
+        equipment: str = "",
+        weight_lb: str = "",
+        commodity: str = "",
+        accessorials: str = "",
+        facility: str = "",
+        terms: str = "",
+        customer_ref: str = "",
+    ) -> Dict[str, str]:
         try:
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            entry = [now, str(self.caller_number), str(self.contact_name), str(date), str(time), str(demo_type), "Demo Scheduled"]
-            vals = log_sheet.get_all_values()
-            if not vals:
-                log_sheet.append_row(["Timestamp", "Number", "Name", "Date", "Time", "Type", "Status"])
-            log_sheet.append_row(entry)
-            return {"status": "success", "message": f"Demo booked for {date} {time} ({demo_type})"}
+            _append("loads", [
+                load_ref, origin_city, origin_state, dest_city, dest_state,
+                pickup_start, pickup_end, delivery_deadline, equipment, weight_lb,
+                commodity, accessorials, facility, terms, customer_ref, _now_iso(), ""
+            ])
+            return {"status": "ok", "load_ref": load_ref}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
     @function_tool
-    async def connect_to_doctor(self, contact_name: str) -> Dict[str, str]:
+    async def add_internal_note(self, load_ref: str, note: str) -> Dict[str, str]:
         try:
-            api_client = VideoSdkCallApis(TOKEN)
-            call_result = api_client.make_outbound_call(
-                gatewayId="42072f7b-2406-4192-954c-bfb870f7840a",
-                sipCallTo="+919664920749",
-                destinationRoomId="jj3b-z0wa-jz90",
+            _append("notes", [load_ref or "-", note, _now_iso()])
+            return {"status": "ok"}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    @function_tool
+    async def propose_tentative_offer(
+        self,
+        load_ref: str,
+        amount_usd: float,
+        expires_at: str,
+        conditions: str,
+        context: str = ""
+    ) -> Dict[str, object]:
+        try:
+            import uuid
+            offer_id = str(uuid.uuid4())
+            now = _now_iso()
+            _append("offers", [
+                offer_id, load_ref, amount_usd, expires_at, conditions,
+                "pending_human", now, now, context
+            ])
+            return {"status": "pending_human", "offer_id": offer_id}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    @function_tool
+    async def request_human_review(self, context: str, suggested_action: str, risk_notes: str = "") -> Dict[str, str]:
+        try:
+            note = f"[REVIEW] action={suggested_action} risk={risk_notes} context=\n{context}"
+            _append("notes", ["-", note, _now_iso()])
+            return {"status": "queued"}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    @function_tool
+    async def register_human_decision(
+        self,
+        offer_id: str,
+        decision: str,
+        counter_amount_usd: Optional[float] = None
+    ) -> Dict[str, str]:
+        try:
+            idx = _find_row_by_col_value("offers", 1, offer_id)
+            if not idx:
+                return {"status": "error", "message": "offer not found"}
+            ws = _ws("offers")
+            row = ws.row_values(idx)
+            while len(row) < 10:
+                row.append("")
+            # columns: 0..9
+            # 0 offer_id, 1 load_ref, 2 amount_usd, 3 expires_at, 4 conditions,
+            # 5 status, 6 created_at, 7 updated_at, 8 context, 9 counter_amount_usd
+            row[5] = decision
+            row[7] = _now_iso()
+            if counter_amount_usd is not None:
+                row[9] = str(counter_amount_usd)
+            _update_row("offers", idx, row)
+            return {"status": "recorded"}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    @function_tool
+    async def send_rate_confirmation(
+        self,
+        load_ref: str,
+        amount_usd: float,
+        terms: str,
+        contact_email: str
+    ) -> Dict[str, object]:
+        try:
+            import uuid
+            doc_id = str(uuid.uuid4())
+            _append("rate_confirmations", [doc_id, load_ref, amount_usd, terms, contact_email, _now_iso()])
+            return {"sent": True, "doc_id": doc_id}
+        except Exception as e:
+            return {"sent": False, "message": str(e)}
+
+    @function_tool
+    async def schedule_appointments(
+        self,
+        load_ref: str,
+        pickup_window_start: str,
+        pickup_window_end: str,
+        delivery_deadline: str
+    ) -> Dict[str, str]:
+        try:
+            _append("appointments", [load_ref, pickup_window_start, pickup_window_end, delivery_deadline, _now_iso()])
+            return {
+                "pickup_appt": f"{pickup_window_start}-{pickup_window_end}",
+                "delivery_appt": delivery_deadline
+            }
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    # -------------- Tools: Config & Escalation --------------
+
+    @function_tool
+    async def get_config_value(self, key: str) -> Dict[str, str]:
+        """
+        Reads a value from an optional 'config' worksheet (A=key, B=value).
+        Returns error if not present.
+        """
+        try:
+            ws = _ws("config")
+            vals = ws.get_all_values()
+            for row in vals:
+                if row and row[0].strip() == key:
+                    return {"status": "ok", "key": key, "value": row[1]}
+            return {"status": "error", "message": f"Key '{key}' not found"}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    @function_tool
+    async def connect_to_executive(self, caller_name: str, reason: str = "negotiation_escalation") -> Dict[str, str]:
+        """
+        Places an outbound call to your EXECUTIVE_PHONE_NUMBER through the VideoSDK SIP gateway.
+        """
+        try:
+            api_client = VideoSdkCallApis(VIDEOSDK_API_TOKEN)
+            _ = api_client.make_outbound_call(
+                gatewayId=VIDEOSDK_SIP_GATEWAY_ID,
+                sipCallTo=EXECUTIVE_PHONE_NUMBER,
+                destinationRoomId=(ROOM_ID or None),
             )
-            return {"status": "success", "message": f"{str(contact_name)} connected to Executive"}
+            note = f"[ESCALATE] Connected {caller_name} to executive for: {reason}"
+            _append("notes", ["-", note, _now_iso()])
+            return {"status": "success", "message": f"{caller_name} escalated to executive"}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
@@ -560,12 +454,13 @@ class MyVoiceAgent(Agent):
                 await self.session.close()
             if self.ctx:
                 await self.ctx.shutdown()
-            if transfer_to_human:
-                return {"status": "success", "message": f"Call ended, transferred: {str(reason)}"}
-            return {"status": "success", "message": f"Call ended: {str(reason)}"}
+            msg = f"Call ended{' and transferred' if transfer_to_human else ''}: {reason}"
+            _append("notes", ["-", f"[END_CALL] {msg}", _now_iso()])
+            return {"status": "success", "message": msg}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
+# ---------- Conversation Flow ----------
 class MyConversationFlow(ConversationFlow):
     def __init__(self, agent: Agent):
         super().__init__(agent)
@@ -580,38 +475,24 @@ class MyConversationFlow(ConversationFlow):
     async def on_turn_end(self) -> None:
         self.is_turn_active = False
 
+# ---------- Entrypoint ----------
 async def start_session(context: JobContext):
     agent = MyVoiceAgent()
     conversation_flow = MyConversationFlow(agent)
+
     model = GeminiRealtime(
-    model="gemini-2.0-flash-live-001",
-    api_key=os.getenv("GOOGLE_API_KEY"),  
-    config=GeminiLiveConfig(
-        voice="Leda",  
-        response_modalities=["AUDIO"]
-        )
+        model="gemini-2.0-flash-live-001",
+        api_key=GOOGLE_API_KEY,
+        config=GeminiLiveConfig(voice=VOICE_NAME, response_modalities=["AUDIO"]),
     )
-
-    # Create realtime pipeline
     pipeline = RealTimePipeline(model=model)
-    # stt = DeepgramSTT(api_key=os.getenv("DEEPGRAM_API_KEY"))
-    # llm = OpenAILLM(model="gpt-4o-mini", api_key=os.getenv("OPENAI_API_KEY"))
-    # tts = ElevenLabsTTS(api_key=os.getenv("ELEVENLABS_API_KEY"))
-    # vad = SileroVAD()
-    # turn_detector = VideoSDKTurnDetector()
-
-    # pipeline = CascadingPipeline(
-    #     stt=stt,
-    #     llm=llm,
-    #     tts=tts,
-    #     vad=vad,
-    #     turn_detector=turn_detector
-    # )
-
     session = AgentSession(agent=agent, pipeline=pipeline, conversation_flow=conversation_flow)
 
-    def on_stream_enabled(data):
-        asyncio.create_task(agent.greet_user())
+    def on_stream_enabled(_):
+        # Single, clean greeting (no on_enter)
+        asyncio.create_task(agent.session.say(
+            f"Hi, this is {AGENT_NAME} with Never Stop Trucking. How can I help on your load?"
+        ))
 
     global_event_emitter.on("AUDIO_STREAM_ENABLED", on_stream_enabled)
 
@@ -625,10 +506,10 @@ async def start_session(context: JobContext):
         await context.shutdown()
 
 def make_context() -> JobContext:
-    room_options = RoomOptions(name="Cascading Agent", playground=True)
+    room_options = RoomOptions(name=f"{AGENT_NAME} Agent", playground=True)
     return JobContext(room_options=room_options)
 
-options = Options(agent_id="DevAgent", max_processes=1, register=True, log_level="DEBUG", host="localhost", port=8081)
+options = Options(agent_id=AGENT_ID, max_processes=1, register=True, log_level=LOG_LEVEL, host=HOST, port=PORT)
 
 if __name__ == "__main__":
     job = WorkerJob(entrypoint=start_session, jobctx=make_context, options=options)
